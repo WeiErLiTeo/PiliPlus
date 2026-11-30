@@ -1,3 +1,5 @@
+import 'dart:io' show Platform;
+
 import 'package:PiliPlus/common/style.dart';
 import 'package:PiliPlus/common/widgets/badge.dart';
 import 'package:PiliPlus/common/widgets/dialog/dialog.dart';
@@ -75,7 +77,9 @@ class PageInfoItem<T extends MultiSelectData> extends StatelessWidget {
                   },
                   child: const Text('删除'),
                 ),
-                if (pageInfo.entries.length == 1 && pageInfo.entries.first.isCompleted)
+                if (Platform.isAndroid &&
+                    pageInfo.entries.length == 1 &&
+                    pageInfo.entries.first.isCompleted)
                   DialogOption(
                     onPressed: () {
                       Get.back();
@@ -86,13 +90,14 @@ class PageInfoItem<T extends MultiSelectData> extends StatelessWidget {
                     },
                     child: const Text('合并为 MP4', style: TextStyle(fontSize: 14)),
                   ),
-                DialogOption(
-                  onPressed: () {
-                    Get.back();
-                    PathUtils.openInMt(pageInfo.dirPath);
-                  },
-                  child: const Text('在 MT 管理器中查看原始文件', style: TextStyle(fontSize: 14)),
-                ),
+                if (Platform.isAndroid)
+                  DialogOption(
+                    onPressed: () {
+                      Get.back();
+                      PathUtils.openInMt(pageInfo.dirPath);
+                    },
+                    child: const Text('在 MT 管理器中查看原始文件', style: TextStyle(fontSize: 14)),
+                  ),
                 DialogOption(
                   onPressed: () {
                     Get.back();

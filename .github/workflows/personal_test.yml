@@ -17,6 +17,11 @@ on:
         required: false
         type: string
         default: ''
+      force_rebuild:
+        description: '强制重新编译（即使 Release 已有同版本 APK/IPA）'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -30,11 +35,73 @@ env:
   APPLICATION_ID: com.example.piliplus
 
 jobs:
+  prepare:
+    name: 检查同版本 Release 产物
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      base_ver: ${{ steps.check.outputs.base_ver }}
+      release_tag: ${{ steps.check.outputs.release_tag }}
+      has_apk: ${{ steps.check.outputs.has_apk }}
+      has_ipa: ${{ steps.check.outputs.has_ipa }}
+    steps:
+      - name: Checkout pubspec
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Check existing Release assets
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          base_ver="$(grep -m1 '^version:' pubspec.yaml | sed -E 's/^version:[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+).*/\1/')"
+          if [[ -z "$base_ver" ]]; then
+            echo "::error::无法从 pubspec.yaml 读取基础版本号"
+            exit 1
+          fi
+
+          # 匹配 v2.2.9 或 v2.2.9-xxxxxxx 等同版本 Release
+          existing_tag="$(gh release list --limit 30 --json tagName \
+            | jq -r --arg v "v${base_ver}" '
+                [ .[].tagName | select(. == $v or startswith($v + "-")) ] | first // empty
+              ')"
+
+          release_tag="${existing_tag:-v${base_ver}}"
+          has_apk="false"
+          has_ipa="false"
+
+          if [[ -n "$existing_tag" ]]; then
+            assets_json="$(gh release view "$existing_tag" --json assets)"
+            if jq -e '.assets[] | select(.name | endswith(".apk"))' <<<"$assets_json" >/dev/null 2>&1; then
+              has_apk="true"
+            fi
+            if jq -e '.assets[] | select(.name | endswith(".ipa"))' <<<"$assets_json" >/dev/null 2>&1; then
+              has_ipa="true"
+            fi
+          fi
+
+          echo "base_ver=${base_ver}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${release_tag}" >> "$GITHUB_OUTPUT"
+          echo "has_apk=${has_apk}" >> "$GITHUB_OUTPUT"
+          echo "has_ipa=${has_ipa}" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## 🔍 同版本 Release 检测（v${base_ver}）"
+            echo
+            echo "- 目标 Release：\`${release_tag}\`"
+            echo "- Android APK：$( [[ "$has_apk" == "true" ]] && echo '✅ 已存在，跳过安卓编译' || echo '⏳ 未发布，准备编译' )"
+            echo "- iOS IPA：$( [[ "$has_ipa" == "true" ]] && echo '✅ 已存在，跳过 iOS 编译' || echo '⏳ 未发布，准备编译' )"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+
   build-apk:
     name: Build Android arm64 APK (个人测试)
+    needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    if: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.base_ref == github.event.repository.default_branch }}
+    if: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.base_ref == github.event.repository.default_branch) && (github.event_name == 'pull_request' || github.event.inputs.force_rebuild == 'true' || needs.prepare.outputs.has_apk != 'true') }}
     defaults:
       run:
         shell: bash
@@ -243,41 +310,42 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-      - name: Publish GitHub Release (APK only)
+      - name: Publish GitHub Release (APK)
         id: release
         if: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && steps.verify.outcome == 'success' && env.APK_FILE != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
         run: |
           set -euo pipefail
           {
             apk_path="build/app/outputs/flutter-apk/${APK_FILE}"
-            tag="v${APP_VERSION}"
+            tag="${RELEASE_TAG:-v${APP_VERSION}}"
             short_sha="${GITHUB_SHA:0:9}"
             sha256="$(sha256sum "$apk_path" | awk '{print $1}')"
             commit_msg="$(git log -1 --pretty=%s)"
-            notes="$(printf -- '- **版本**：`%s`（`%s` @ `%s`）\n- **更新内容**：%s\n- **安装包**：`%s`（仅 Android arm64-v8a Release APK，不含 IPA）\n- **SHA-256**：`%s`\n' \
+            notes="$(printf -- '- **版本**：`%s`（`%s` @ `%s`）\n- **更新内容**：%s\n- **Android APK**：`%s`（SHA-256: `%s`）\n' \
               "$tag" "$GITHUB_REF_NAME" "$short_sha" "$commit_msg" "$APK_FILE" "$sha256")"
             if gh release view "$tag" >/dev/null 2>&1; then
               gh release upload "$tag" "$apk_path" --clobber
-              gh release edit "$tag" --title "PiliPlus ${tag} (arm64-v8a)" --notes "$notes" --latest
             else
               gh release create "$tag" "$apk_path" \
                 --target "$GITHUB_SHA" \
-                --title "PiliPlus ${tag} (arm64-v8a)" \
+                --title "PiliPlus ${tag}" \
                 --notes "$notes" \
-                --latest
+                --latest \
+                || gh release upload "$tag" "$apk_path" --clobber
             fi
             rel_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${tag}"
             dl_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${tag}/${APK_FILE}"
             {
-              echo "## 📦 GitHub Release 自动发布（仅 APK）"
+              echo "## 📦 GitHub Release 自动发布（APK）"
               echo
               echo "- 发布页：[${tag}](${rel_url})"
               echo "- APK 直链：[${APK_FILE}](${dl_url})"
               echo
             } >> "$GITHUB_STEP_SUMMARY"
-            echo "GitHub Release 发布成功：${rel_url}"
+            echo "GitHub Release APK 发布成功：${rel_url}"
           } 2>&1 | tee "$LOG_DIR/release.log"
 
       # ============================================================
@@ -450,3 +518,93 @@ jobs:
           path: ${{ runner.temp }}/step-logs
           if-no-files-found: ignore
           retention-days: 7
+
+  build-ios:
+    name: Build iOS unsigned IPA (个人测试)
+    needs: prepare
+    runs-on: macos-26
+    timeout-minutes: 60
+    if: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.event.inputs.force_rebuild == 'true' || needs.prepare.outputs.has_ipa != 'true') }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version-file: pubspec.yaml
+          cache: true
+
+      - name: Set and Extract version
+        shell: pwsh
+        run: lib/scripts/build.ps1
+
+      - name: Apply Framework Patch (iOS)
+        shell: pwsh
+        run: lib/scripts/patch.ps1 iOS
+
+      - name: Build and Package unsigned IPA
+        env:
+          BASE_VER: ${{ needs.prepare.outputs.base_ver }}
+        run: |
+          set -euo pipefail
+          flutter build ios --release --no-codesign --dart-define-from-file=pili_release.json --no-pub
+          rm -rf Payload
+          ln -sf ./build/ios/iphoneos Payload
+          # make AltSign / TrollStore happy
+          if [[ -d Payload/Runner.app/Frameworks ]]; then
+            find Payload/Runner.app/Frameworks -type d -name "*.framework" -exec codesign --force --sign - --preserve-metadata=identifier,entitlements {} \;
+          fi
+          short_sha="${GITHUB_SHA:0:9}"
+          ipa_file="PiliPlus-${BASE_VER}-${short_sha}-ios-unsigned.ipa"
+          zip -r9 "$ipa_file" Payload/Runner.app
+          unzip -tq "$ipa_file"
+          ls -lh "$ipa_file"
+          echo "IPA_FILE=${ipa_file}" >> "$GITHUB_ENV"
+
+      - name: Upload IPA artifact
+        if: ${{ !cancelled() && env.IPA_FILE != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.IPA_FILE }}
+          path: ${{ env.IPA_FILE }}
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Publish GitHub Release (IPA)
+        if: ${{ !cancelled() && env.IPA_FILE != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          tag="${RELEASE_TAG}"
+          short_sha="${GITHUB_SHA:0:9}"
+          sha256="$(shasum -a 256 "$IPA_FILE" | awk '{print $1}')"
+          commit_msg="$(git log -1 --pretty=%s)"
+          notes="$(printf -- '- **版本**：`%s`（`%s` @ `%s`）\n- **更新内容**：%s\n- **iOS IPA（未签名）**：`%s`（SHA-256: `%s`）\n' \
+            "$tag" "$GITHUB_REF_NAME" "$short_sha" "$commit_msg" "$IPA_FILE" "$sha256")"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "$IPA_FILE" --clobber
+          else
+            gh release create "$tag" "$IPA_FILE" \
+              --target "$GITHUB_SHA" \
+              --title "PiliPlus ${tag}" \
+              --notes "$notes" \
+              --latest \
+              || gh release upload "$tag" "$IPA_FILE" --clobber
+          fi
+          rel_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${tag}"
+          dl_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${tag}/${IPA_FILE}"
+          {
+            echo "## 🍎 GitHub Release 自动发布（iOS IPA）"
+            echo
+            echo "- 发布页：[${tag}](${rel_url})"
+            echo "- IPA 直链：[${IPA_FILE}](${dl_url})"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "GitHub Release IPA 发布成功：${rel_url}"

@@ -1,3 +1,5 @@
+import 'dart:io' show Platform;
+
 import 'package:PiliPlus/common/widgets/badge.dart';
 import 'package:PiliPlus/models/common/video/base_quality.dart';
 import 'package:PiliPlus/models/common/video/video_type.dart';
@@ -138,7 +140,7 @@ class BiliDownloadEntryInfo with MultiSelectData {
             );
           },
         ),
-        if (isCompleted) ...[
+        if (Platform.isAndroid && isCompleted) ...[
           PopupMenuItem(
             height: 38,
             child: const Text('合并为 MP4', style: TextStyle(fontSize: 13)),
