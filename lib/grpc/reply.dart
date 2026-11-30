@@ -153,6 +153,63 @@ abstract final class ReplyGrpc {
     return false;
   }
 
+  static const int _maxTrackedBlockedReplyIds = 800;
+  static final Set<Int64> _blockedReplyIds = <Int64>{};
+
+  static void _trackBlockedReplyId(Int64 id) {
+    if (id == Int64.ZERO) return;
+    if (_blockedReplyIds.length >= _maxTrackedBlockedReplyIds) {
+      _blockedReplyIds.remove(_blockedReplyIds.first);
+    }
+    _blockedReplyIds.add(id);
+  }
+
+  /// 过滤楼中楼：先执行常规屏蔽（含记录鱼号到待审池），再连带隐藏回复已屏蔽账号或已被隐藏评论的楼中楼
+  static void _filterSubReplies(
+    List<ReplyInfo> replies,
+    int? upMid, {
+    Map<Int64, ReplyInfo>? removed,
+  }) {
+    if (replies.isEmpty) return;
+
+    // 1. 常规过滤（发评论者本人命中规则）
+    replies.removeWhere((child) {
+      final hit = needRemoveGrpcWithUp(child, upMid);
+      if (hit) {
+        _trackBlockedReplyId(child.id);
+        if (removed != null) removed[child.id] = child;
+      }
+      return hit;
+    });
+
+    // 2. 连带隐藏：回复已屏蔽账号 / 回复刚刚被隐藏的父楼中楼（最多追踪 4 层套娃）
+    final nativeBlackMids = GlobalData().blackMids;
+    for (int pass = 0; pass < 4 && replies.isNotEmpty; pass++) {
+      bool removedAny = false;
+      replies.removeWhere((child) {
+        if (upMid != null && child.mid.toInt() == upMid) return false;
+        final isChildOfBlocked =
+            child.root != Int64.ZERO &&
+            child.parent != child.root &&
+            _blockedReplyIds.contains(child.parent);
+        final hit =
+            isChildOfBlocked ||
+            CommentFishFilter.isReplyingToBlockedTarget(
+              child,
+              upMid,
+              nativeBlackMids: nativeBlackMids,
+            );
+        if (hit) {
+          _trackBlockedReplyId(child.id);
+          if (removed != null) removed[child.id] = child;
+          removedAny = true;
+        }
+        return hit;
+      });
+      if (!removedAny) break;
+    }
+  }
+
   static bool needRemoveGrpc(ReplyInfo reply) {
     return needRemoveGrpcWithUp(reply, null);
   }
@@ -186,25 +243,28 @@ abstract final class ReplyGrpc {
       if (response.hasUpTop()) {
         final topReply = response.upTop;
         if (needRemoveGrpcWithUp(topReply, upMid)) {
+          _trackBlockedReplyId(topReply.id);
           response.clearUpTop();
         } else {
-          topReply.replies.removeWhere(
-            (child) => needRemoveGrpcWithUp(child, upMid),
-          );
+          _filterSubReplies(topReply.replies, upMid);
         }
       }
       if (response.hasAdminTop() && needRemoveGrpcWithUp(response.adminTop, upMid)) {
+        _trackBlockedReplyId(response.adminTop.id);
         response.clearAdminTop();
       }
       if (response.hasVoteTop() && needRemoveGrpcWithUp(response.voteTop, upMid)) {
+        _trackBlockedReplyId(response.voteTop.id);
         response.clearVoteTop();
       }
 
       if (response.replies.isNotEmpty) {
         response.replies.removeWhere((item) {
           final hasMatch = needRemoveGrpcWithUp(item, upMid);
-          if (!hasMatch && item.replies.isNotEmpty) {
-            item.replies.removeWhere((child) => needRemoveGrpcWithUp(child, upMid));
+          if (hasMatch) {
+            _trackBlockedReplyId(item.id);
+          } else if (item.replies.isNotEmpty) {
+            _filterSubReplies(item.replies, upMid);
           }
           return hasMatch;
         });
@@ -253,15 +313,7 @@ abstract final class ReplyGrpc {
           response.hasSubjectControl() && response.subjectControl.hasUpMid()
               ? response.subjectControl.upMid.toInt()
               : null;
-      response.root.replies.removeWhere(
-        removed == null
-            ? (child) => needRemoveGrpcWithUp(child, upMid)
-            : (i) {
-                final flag = needRemoveGrpcWithUp(i, upMid);
-                if (flag) removed[i.id] = i;
-                return flag;
-              },
-      );
+      _filterSubReplies(response.root.replies, upMid, removed: removed);
     }
     return res;
   }
@@ -284,7 +336,7 @@ abstract final class ReplyGrpc {
       final upMid = response.hasSubjectControl() && response.subjectControl.hasUpMid()
           ? response.subjectControl.upMid.toInt()
           : null;
-      response.replies.removeWhere((child) => needRemoveGrpcWithUp(child, upMid));
+      _filterSubReplies(response.replies, upMid);
     }
     return res;
   }
@@ -311,7 +363,7 @@ abstract final class ReplyGrpc {
       final upMid = response.hasSubjectControl() && response.subjectControl.hasUpMid()
           ? response.subjectControl.upMid.toInt()
           : null;
-      response.replies.removeWhere((child) => needRemoveGrpcWithUp(child, upMid));
+      _filterSubReplies(response.replies, upMid);
     }
     return res;
   }

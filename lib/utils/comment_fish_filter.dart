@@ -190,6 +190,84 @@ abstract final class CommentFishFilter {
     multiLine: true,
   );
 
+  // 楼中楼回复前缀：回复 @某人 : ...
+  static final RegExp _replyTargetPrefixReg = RegExp(
+    r'^回复\s*@([^:\n：]{1,40}?)\s*[:：]',
+  );
+
+  static bool isStrongFishName(String name) =>
+      name.isNotEmpty && _fishNameStrongReg.hasMatch(name);
+
+  /// 检查楼中楼是否在回复已屏蔽/疑似鱼号的目标（仅隐藏，绝不将发这条回复的活人写入待审池）
+  static bool isReplyingToBlockedTarget(
+    ReplyInfo reply,
+    int? upMid, {
+    required Set<int> nativeBlackMids,
+  }) {
+    final authorMid = reply.mid.toInt();
+    if (upMid != null && authorMid == upMid) return false;
+
+    final msg = reply.content.message;
+    if (!msg.startsWith('回复')) return false;
+
+    final atPrefix = RegExp(r'^回复\s*@').firstMatch(msg);
+    if (atPrefix == null) return false;
+    final afterAt = msg.substring(atPrefix.end);
+
+    bool isBlockedName(String name) {
+      if (name.isEmpty) return false;
+      if (enableNameFilter && replyNameRegExp.hasMatch(name)) return true;
+      if (enableFishFilter && isStrongFishName(name)) return true;
+      return false;
+    }
+
+    // 优先通过 atNameToMid 精确匹配开头被回复人的 UID 与昵称
+    String? matchedName;
+    int? matchedMid;
+    for (final entry in reply.content.atNameToMid.entries) {
+      final candidate = entry.key;
+      if (candidate.isEmpty || !afterAt.startsWith(candidate)) continue;
+      final endIdx = candidate.length;
+      if (endIdx < afterAt.length) {
+        final nextChar = afterAt.codeUnitAt(endIdx);
+        // 后面紧跟空格、冒号（中/英文）或换行才算完整匹配
+        final isBoundary =
+            nextChar == 0x20 ||
+            nextChar == 0x3A || // ':'
+            nextChar == 0xFF1A || // '：'
+            nextChar == 0x0A;
+        if (!isBoundary) continue;
+      }
+      if (matchedName == null || candidate.length > matchedName.length) {
+        matchedName = candidate;
+        matchedMid = entry.value.toInt();
+      }
+    }
+
+    if (matchedMid != null) {
+      if ((upMid != null && matchedMid == upMid) ||
+          humanWhiteMids.contains(matchedMid)) {
+        return false;
+      }
+      if (nativeBlackMids.contains(matchedMid) ||
+          fishBlockMids.contains(matchedMid) ||
+          subscribedBlockMids.contains(matchedMid) ||
+          capturedMap.containsKey(matchedMid)) {
+        return true;
+      }
+      return isBlockedName(matchedName ?? '');
+    }
+
+    // 兜底：若被回复人账号异常导致 atNameToMid 缺失，按开头「回复 @昵称 :」匹配昵称规则
+    final fallbackMatch = _replyTargetPrefixReg.firstMatch(msg);
+    if (fallbackMatch != null) {
+      final targetName = fallbackMatch.group(1)?.trim() ?? '';
+      return isBlockedName(targetName);
+    }
+
+    return false;
+  }
+
   static Map<int, CapturedFishEntry> _loadCapturedMap() {
     final raw = Pref.fishCapturedRawJson;
     if (raw.isEmpty) return <int, CapturedFishEntry>{};

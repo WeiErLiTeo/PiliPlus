@@ -19,7 +19,7 @@ on:
         default: ''
 
 permissions:
-  contents: read
+  contents: write
   actions: read
 
 concurrency:
@@ -137,6 +137,7 @@ jobs:
             fi
             dst="$apk_dir/PiliPlus-${ver}-arm64-v8a-release.apk"
             mv "$src" "$dst"
+            echo "APP_VERSION=${ver}" >> "$GITHUB_ENV"
             echo "APK_FILE=$(basename "$dst")" >> "$GITHUB_ENV"
             echo "=== 重命名后的产物 ==="
             ls -lh "$apk_dir"/
@@ -242,6 +243,43 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Publish GitHub Release (APK only)
+        id: release
+        if: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && steps.verify.outcome == 'success' && env.APK_FILE != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          {
+            apk_path="build/app/outputs/flutter-apk/${APK_FILE}"
+            tag="v${APP_VERSION}"
+            short_sha="${GITHUB_SHA:0:9}"
+            sha256="$(sha256sum "$apk_path" | awk '{print $1}')"
+            commit_msg="$(git log -1 --pretty=%s)"
+            notes="$(printf -- '- **版本**：`%s`（`%s` @ `%s`）\n- **更新内容**：%s\n- **安装包**：`%s`（仅 Android arm64-v8a Release APK，不含 IPA）\n- **SHA-256**：`%s`\n' \
+              "$tag" "$GITHUB_REF_NAME" "$short_sha" "$commit_msg" "$APK_FILE" "$sha256")"
+            if gh release view "$tag" >/dev/null 2>&1; then
+              gh release upload "$tag" "$apk_path" --clobber
+              gh release edit "$tag" --title "PiliPlus ${tag} (arm64-v8a)" --notes "$notes" --latest
+            else
+              gh release create "$tag" "$apk_path" \
+                --target "$GITHUB_SHA" \
+                --title "PiliPlus ${tag} (arm64-v8a)" \
+                --notes "$notes" \
+                --latest
+            fi
+            rel_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${tag}"
+            dl_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${tag}/${APK_FILE}"
+            {
+              echo "## 📦 GitHub Release 自动发布（仅 APK）"
+              echo
+              echo "- 发布页：[${tag}](${rel_url})"
+              echo "- APK 直链：[${APK_FILE}](${dl_url})"
+              echo
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "GitHub Release 发布成功：${rel_url}"
+          } 2>&1 | tee "$LOG_DIR/release.log"
+
       # ============================================================
       # 报错流程：只在有步骤失败时运行
       # ============================================================
@@ -264,7 +302,7 @@ jobs:
           TAIL_LINES=150
           KEY_LINES=40
 
-          STEP_ORDER=(prep checkout java setup_key flutter patch build_script build_apk rename verify mark_unverified direct_link upload)
+          STEP_ORDER=(prep checkout java setup_key flutter patch build_script build_apk rename verify mark_unverified direct_link upload release)
           declare -A STEP_NAME=(
             [prep]="Prepare error log directory"
             [checkout]="Checkout repository"
@@ -279,6 +317,7 @@ jobs:
             [mark_unverified]="Mark APK as unverified"
             [direct_link]="Upload APK direct link"
             [upload]="Upload APK"
+            [release]="Publish GitHub Release (APK only)"
           )
           declare -A STEP_CMD=(
             [prep]="mkdir -p \$RUNNER_TEMP/step-logs"
